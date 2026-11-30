@@ -36,6 +36,7 @@ const TEXT = {
       footer: 'Raport: qa-loop. Werdykt liczony regułami z wyników testera, nie z jego opinii.',
       unattended: 'bez obsługi', planQuestions: 'Pytania do człowieka', assumptions: 'Założenia (bez potwierdzenia człowieka)',
       affects: 'dotyczy', assumed: 'przyjęto do testu', options: 'możliwe odpowiedzi', resolved: 'rozstrzygnięte',
+      scope: 'Zakres ponownego testu', carried: 'przeniesiony z', carriedNote: (date) => `pozostałe przypadki przeniesione z testu z ${date}`,
     },
     category: {
       functional: 'funkcjonalny', security: 'bezpieczeństwo', ux: 'UX', content: 'treść', visual: 'wygląd',
@@ -77,6 +78,7 @@ const TEXT = {
       footer: 'Report: qa-loop. The verdict is computed by rules from the tester’s results, not from its opinion.',
       unattended: 'unattended', planQuestions: 'Questions for a human', assumptions: 'Assumptions (not confirmed by a human)',
       affects: 'affects', assumed: 'tested as', options: 'possible answers', resolved: 'resolved',
+      scope: 'Retest scope', carried: 'carried over from', carriedNote: (date) => `other cases carried over from the run of ${date}`,
     },
     category: {
       functional: 'functional', security: 'security', ux: 'UX', content: 'content', visual: 'visual',
@@ -104,6 +106,24 @@ const cell = (value, max = 160) => {
 };
 const link = (path) => `[${path.split('/').pop()}](${encodeURI(path)})`;
 const image = (path) => `![${path.split('/').pop()}](${encodeURI(path)})`;
+
+// A run stamp (RRRRMMDD-GGMMSS) as a date people read.
+function stampDate(lang, stamp) {
+  const m = String(stamp || '').match(/^(\d{4})(\d{2})(\d{2})/);
+  if (!m) return String(stamp || '');
+  return lang === 'pl' ? `${m[3]}.${m[2]}.${m[1]}` : `${m[1]}-${m[2]}-${m[3]}`;
+}
+
+// Results carried from the previous run in a retest of chosen cases are marked wherever they are listed.
+const carriedMark = (lang, item) => (item.carried_from ? ` ↩ ${texts(lang).h.carried} ${stampDate(lang, item.carried_from)}` : '');
+
+// The retest's scope: the cases tested again; the others come from the previous run.
+function scopeLine(lang, run, results) {
+  if (!Array.isArray(run.only) || !run.only.length) return null;
+  const t = texts(lang);
+  const from = results?.carried?.from || String(run.retest_of || '').split('/').pop();
+  return `**${t.h.scope}:** ${run.only.join(', ')} — ${t.h.carriedNote(stampDate(lang, from))}`;
+}
 
 function pickEvidence(evidence = [], max = 3) {
   const rank = (p) => (IMAGE.test(p) ? 0 : VIDEO.test(p) ? 1 : /trace\.zip$/i.test(p) ? 2 : 3);
@@ -155,7 +175,7 @@ function detailBlock(lang, item, { local, heading = '###' }) {
   const isFinding = Boolean(item.type);
   const label = isFinding ? `${t.type[item.type]}${item.type === 'BUG' ? ` (${item.severity})` : ''}` : t.status[item.status];
   const category = item.category ? ` [${t.category[item.category] || item.category}]` : '';
-  const lines = [`${heading} ${item.id} · ${label}${category} — ${item.title || item.charter || ''}`];
+  const lines = [`${heading} ${item.id} · ${label}${category} — ${item.title || item.charter || ''}${carriedMark(lang, item)}`];
   if (item.steps?.length) lines.push(`- **${t.h.steps}:** ${item.steps.map((s, i) => `${i + 1}. ${s}`).join(' ')}`);
   if (item.expected) lines.push(`- **${t.h.expected}:** ${item.expected}`);
   if (item.actual) lines.push(`- **${t.h.actual}:** ${item.actual}`);
@@ -269,6 +289,8 @@ export function renderReport({ lang = 'en', run, plan, normalized, verdict, resu
   const helped = assistedLine(lang, normalized.cases, { local: true });
   if (helped) out.push(helped, '');
   out.push(header(lang, run, plan), '');
+  const scope = scopeLine(lang, run, results);
+  if (scope) out.push(scope, '');
 
   const questions = normalized.questions || [];
   const assumptions = normalized.assumptions || [];
@@ -276,7 +298,7 @@ export function renderReport({ lang = 'en', run, plan, normalized, verdict, resu
   out.push(`## ${t.h.acceptance}`, '', `| # | ${t.h.criterion} | ${t.h.result} | ${t.h.proof} |`, '|---|---|---|---|');
   for (const c of acceptance) {
     const proof = [cell(caseNote(lang, c), 140), ...pickEvidence(c.evidence, 2).map(link)].filter(Boolean).join(' ');
-    out.push(`| ${c.id} | ${cell(c.title, 140)} | ${t.status[c.status]}${mark(c.id)} | ${proof} |`);
+    out.push(`| ${c.id} | ${cell(c.title, 140)} | ${t.status[c.status]}${mark(c.id)}${carriedMark(lang, c)} | ${proof} |`);
   }
   out.push('');
 
@@ -292,7 +314,7 @@ export function renderReport({ lang = 'en', run, plan, normalized, verdict, resu
     out.push(`## ${t.h.other}`, '', `| # | ${t.h.goal} | ${t.h.result} | ${t.h.proof} |`, '|---|---|---|---|');
     for (const c of others) {
       const proof = [cell(caseNote(lang, c), 140), ...pickEvidence(c.evidence, 1).map(link)].filter(Boolean).join(' ');
-      out.push(`| ${c.id} | ${cell(c.title || c.charter, 140)} | ${t.status[c.status]} | ${proof} |`);
+      out.push(`| ${c.id} | ${cell(c.title || c.charter, 140)} | ${t.status[c.status]}${carriedMark(lang, c)} | ${proof} |`);
     }
     out.push('');
   }
@@ -346,13 +368,15 @@ export function renderJiraComment({ lang = 'en', run, plan, normalized, verdict,
   const helped = assistedLine(lang, normalized.cases, { local: false });
   if (helped) out.push(helped, '');
   out.push(`${t.h.env}: ${plan.base_url || '—'} · ${run.created_at || ''} · ${t.h.mode}: ${plan.mode || 'standard'}${run.unattended ? ` (${t.h.unattended})` : ''}`, '');
+  const scope = scopeLine(lang, run, results);
+  if (scope) out.push(scope, '');
   const questions = normalized.questions || [];
   const assumptions = normalized.assumptions || [];
   const mark = questionMarks(questions);
   out.push(`**${t.h.acceptance}**`, '', `| # | ${t.h.criterion} | ${t.h.result} |`, '|---|---|---|');
   for (const c of acceptance) {
     const note = c.status === 'PASS' ? '' : ` — ${cell(caseNote(lang, c), 120)}`;
-    out.push(`| ${c.id} | ${cell(c.title, 120)} | ${t.status[c.status]}${mark(c.id)}${note} |`);
+    out.push(`| ${c.id} | ${cell(c.title, 120)} | ${t.status[c.status]}${mark(c.id)}${carriedMark(lang, c)}${note} |`);
   }
   out.push('');
   if (questions.length) out.push(`**${t.h.planQuestions}**`, '', ...questionLines(lang, questions), '');

@@ -284,3 +284,123 @@ test('runs without --unattended record unattended: false', () => {
   writeFileSync(join(project, '.qa', 'config.yml'), 'language: en\n');
   assert.equal(run(['run', 'new', '--ticket', 'T-6', '--from', project], project).unattended, false);
 });
+
+const runFail = (args, cwd) => {
+  try {
+    execFileSync('node', [CLI, ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (error) {
+    return JSON.parse(error.stdout);
+  }
+  throw new Error(`expected qa-loop ${args.join(' ')} to fail`);
+};
+
+function projectWithRun(lang = 'pl') {
+  const project = mkdtempSync(join(tmpdir(), 'qa-loop-'));
+  mkdirSync(join(project, '.qa'));
+  writeFileSync(join(project, '.qa', 'config.yml'), `language: ${lang}\n`);
+  const first = run(['run', 'new', '--ticket', 'BO-1', '--from', project, '--lang', lang], project).run_dir;
+  const plan = {
+    cases: [
+      { id: 'AC-1', level: 'acceptance', title: 'Zakładka ma licznik', expected: 'Licznik = liczba wierszy' },
+      { id: 'AC-2', level: 'acceptance', title: 'Zgłoszenie typu Reklamacja', expected: 'Wiersz z produktami' },
+      { id: 'EX-1', level: 'exploratory', title: 'Przejścia między zamówieniami', charter: 'Zmiana zamówienia' },
+    ],
+  };
+  writeFileSync(join(first, 'plan.json'), JSON.stringify(plan));
+  for (const id of ['AC-1', 'EX-1']) mkdirSync(join(first, 'evidence', id), { recursive: true });
+  writeFileSync(join(first, 'evidence', 'AC-1', 'tab.png'), 'png');
+  writeFileSync(join(first, 'evidence', 'EX-1', 'stale.png'), 'png');
+  writeFileSync(join(first, 'evidence', 'EX-1', 'switch.png'), 'png');
+  const results = {
+    cases: [
+      { id: 'AC-1', status: 'PASS', assertion: 'Licznik (3) = 3 wiersze', evidence: ['evidence/AC-1/tab.png'] },
+      { id: 'AC-2', status: 'BLOCKED', blocked_reason: 'Zamówienie 2024010608551633 nie istnieje na STG' },
+      { id: 'EX-1', status: 'PASS', assertion: 'Dane odświeżone', evidence: ['evidence/EX-1/switch.png'] },
+    ],
+    findings: [
+      { id: 'F-1', case: 'EX-1', type: 'BUG', severity: 'low', related_to_change: 'no', title: 'Stary podgląd po zmianie hasha', steps: ['Zmień hash'], actual: 'Dane z A', reproductions: 2, evidence: ['evidence/EX-1/stale.png'] },
+      { id: 'F-2', case: 'AC-2', type: 'QUESTION', related_to_change: 'unknown', title: 'Brak danych typu Reklamacja', steps: ['Lista zgłoszeń'], actual: 'Brak' },
+    ],
+  };
+  writeFileSync(join(first, 'results.json'), JSON.stringify(results));
+  run(['verdict', '--run', first], project);
+  return { project, first, plan };
+}
+
+test('--only needs --retest and known case ids; without a previous run it is ignored', () => {
+  const empty = mkdtempSync(join(tmpdir(), 'qa-loop-'));
+  mkdirSync(join(empty, '.qa'));
+  writeFileSync(join(empty, '.qa', 'config.yml'), 'language: en\n');
+  assert.match(runFail(['run', 'new', '--ticket', 'BO-1', '--from', empty, '--only', 'AC-1'], empty).error, /--only needs --retest/);
+  const fresh = run(['run', 'new', '--ticket', 'BO-1', '--from', empty, '--retest', '--only', 'AC-1'], empty);
+  assert.equal(fresh.only, null);
+  assert.match(fresh.only_ignored, /no previous run/);
+  assert.equal(readJsonFile(join(fresh.run_dir, 'run.json')).only, null);
+
+  const { project } = projectWithRun();
+  const unknown = runFail(['run', 'new', '--ticket', 'BO-1', '--from', project, '--retest', '--only', 'AC-2,AC-9'], project);
+  assert.match(unknown.error, /AC-9 not in the previous run/);
+  assert.deepEqual(unknown.valid_ids, ['AC-1', 'AC-2', 'EX-1']);
+});
+
+test('a retest of chosen cases carries the other results, findings and evidence; check guards them', () => {
+  const { project, first, plan } = projectWithRun();
+  const created = run(['run', 'new', '--ticket', 'BO-1', '--from', project, '--retest', '--only', 'AC-2', '--lang', 'pl'], project);
+  assert.deepEqual(created.only, ['AC-2']);
+  assert.equal(created.retest_of, first);
+  const dir = created.run_dir;
+  writeFileSync(join(dir, 'plan.json'), JSON.stringify(plan));
+  assert.match(runFail(['carry', '--run', join(project, '.qa', 'runs', 'BO-1', first.split('/').pop())], project).error, /retest started with --only/);
+
+  const carried = run(['carry', '--run', dir], project);
+  const stamp = first.split('/').pop().slice(0, 15);
+  assert.equal(carried.from, stamp);
+  assert.deepEqual(carried.carried_cases, ['AC-1', 'EX-1']);
+  assert.deepEqual(carried.carried_findings, ['F-1']);
+  assert.ok(existsSync(join(dir, 'evidence', 'AC-1', 'tab.png')));
+  assert.ok(existsSync(join(dir, 'evidence', 'EX-1', 'stale.png')));
+  const results = readJsonFile(join(dir, 'results.json'));
+  assert.deepEqual(results.cases.map((c) => [c.id, c.carried_from]), [['AC-1', stamp], ['EX-1', stamp]]);
+  assert.deepEqual(results.findings.map((f) => f.id), ['F-1']);
+  assert.deepEqual(results.carried, { from: stamp, cases: ['AC-1', 'EX-1'], findings: ['F-1'] });
+
+  // Progress counts only the chosen cases.
+  let progress = run(['progress', '--ticket', 'BO-1', '--from', project], project);
+  assert.deepEqual([progress.done, progress.total, progress.only], [0, 1, ['AC-2']]);
+  assert.deepEqual(run(['check', '--run', dir], project).issues, ['results.json: no result for planned case AC-2']);
+
+  // The tester adds the chosen case and keeps the carried ones.
+  mkdirSync(join(dir, 'evidence', 'AC-2'), { recursive: true });
+  writeFileSync(join(dir, 'evidence', 'AC-2', 'row.png'), 'png');
+  const chosen = { id: 'AC-2', status: 'PASS', assertion: 'Wiersz R-2 z produktami (zamówienie 1026031211569090)', evidence: ['evidence/AC-2/row.png'] };
+  writeFileSync(join(dir, 'results.json'), JSON.stringify({ ...results, cases: [...results.cases, chosen] }));
+  assert.equal(run(['check', '--run', dir], project).ok, true);
+  progress = run(['progress', '--ticket', 'BO-1', '--from', project], project);
+  assert.deepEqual([progress.done, progress.total], [1, 1]);
+
+  // A carried result changed or removed by the tester is an issue.
+  const changed = results.cases.map((c) => (c.id === 'AC-1' ? { ...c, assertion: 'inaczej' } : c)).filter((c) => c.id !== 'EX-1');
+  writeFileSync(join(dir, 'results.json'), JSON.stringify({ ...results, cases: [...changed, chosen] }));
+  assert.deepEqual(run(['check', '--run', dir], project).issues, [
+    'results.json: no result for planned case EX-1',
+    'results.json: carried case AC-1 was changed (test only the chosen cases)',
+    'results.json: carried case EX-1 was removed (carried results stay as they were)',
+  ]);
+
+  // The verdict counts carried results; the report and verdict.json mark them and list the scope.
+  writeFileSync(join(dir, 'results.json'), JSON.stringify({ ...results, cases: [...results.cases, chosen] }));
+  const outcome = run(['verdict', '--run', dir], project);
+  assert.equal(outcome.verdict, 'ACCEPT');
+  assert.deepEqual(outcome.scope, ['AC-2']);
+  const verdictFile = readJsonFile(join(dir, 'verdict.json'));
+  assert.equal(verdictFile.cases.find((c) => c.id === 'AC-1').carried_from, stamp);
+  assert.equal(verdictFile.cases.find((c) => c.id === 'AC-2').carried_from, undefined);
+  const date = `${stamp.slice(6, 8)}.${stamp.slice(4, 6)}.${stamp.slice(0, 4)}`;
+  const report = readFileSync(join(dir, 'report.md'), 'utf8');
+  assert.match(report, new RegExp(`Zakres ponownego testu:\\*\\* AC-2 — pozostałe przypadki przeniesione z testu z ${date.replace(/\./g, '\\.')}`));
+  assert.match(report, new RegExp(`\\| AC-1 \\| .* ↩ przeniesiony z ${date.replace(/\./g, '\\.')}`));
+  assert.doesNotMatch(report, /\| AC-2 \| .*przeniesiony/);
+  assert.match(readFileSync(join(dir, 'jira-comment.md'), 'utf8'), /Zakres ponownego testu/);
+});
+
+const readJsonFile = (path) => JSON.parse(readFileSync(path, 'utf8'));

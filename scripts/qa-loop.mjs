@@ -11,7 +11,8 @@ import { probeUrl } from './lib/probe.mjs';
 
 const USAGE = `qa-loop <command> [options]
   preflight [--from PATH]                       project, config, git and tool status
-  run new --ticket KEY [--from PATH] [--mode quick|standard|deep] [--lang pl|en] [--retest] [--unattended]
+  run new --ticket KEY [--from PATH] [--mode quick|standard|deep] [--lang pl|en] [--retest [--only ID,ID]] [--unattended]
+  carry --run DIR                               retest with --only: copy the previous results of the other cases (with findings and evidence)
   context --run DIR [--pr URL]... [--base REF]  changed files and the areas they touch
   run close [--from PATH]                       end an abandoned run (product files become editable again)
   env --run DIR | [--url URL] [--state FILE]... app reachability, saved logins; with --run also the browser network guard
@@ -210,6 +211,21 @@ function runNew(args) {
   const previous = existsSync(ticketDir)
     ? readdirSync(ticketDir).filter((n) => /^\d{8}-\d{6}/.test(n)).sort().pop() ?? null
     : null;
+  // --only (a retest of chosen cases): the ids must be cases of the previous run; without one the whole plan runs.
+  let only = null;
+  let onlyIgnored = null;
+  if (args.only !== undefined) {
+    if (!args.retest) fail('--only needs --retest: it picks cases of the previous run to test again');
+    const ids = [...new Set(String(args.only === true ? '' : args.only).split(',').map((id) => id.trim()).filter(Boolean))];
+    if (!ids.length) fail('--only needs case ids, e.g. --only AC-2,AC-5');
+    if (!previous) onlyIgnored = 'no previous run: the whole plan runs';
+    else {
+      const valid = previousCaseIds(join(ticketDir, previous));
+      const unknown = ids.filter((id) => !valid.includes(id));
+      if (unknown.length) fail(`--only: ${unknown.join(', ')} not in the previous run`, { valid_ids: valid });
+      only = ids;
+    }
+  }
   const stamp = timestamp();
   let runDir = join(ticketDir, stamp);
   for (let n = 2; existsSync(runDir); n++) runDir = join(ticketDir, `${stamp}-${n}`);
@@ -227,11 +243,92 @@ function runNew(args) {
     git: gitInfo(project.root),
     retest_of: args.retest && previous ? join(ticketDir, previous) : null,
     unattended: Boolean(args.unattended),
+    only,
   };
   writeJson(join(runDir, 'run.json'), run);
   // While this marker exists, the guard hook keeps product files read-only.
   writeJson(join(qaDir, 'runs', '.active.json'), { key, run_dir: runDir, started_at: run.created_at });
-  print({ ok: true, ...run, previous_run: previous ? join(ticketDir, previous) : null });
+  print({ ok: true, ...run, previous_run: previous ? join(ticketDir, previous) : null, ...(onlyIgnored ? { only_ignored: onlyIgnored } : {}) });
+}
+
+// Case ids of a run: its plan, or its results when the plan is gone.
+function previousCaseIds(runDir) {
+  for (const name of ['plan.json', 'results.json']) {
+    try {
+      const data = readJson(join(runDir, name));
+      if (Array.isArray(data.cases) && data.cases.length) return data.cases.map((c) => c.id).filter(Boolean);
+    } catch {
+      // try the next file
+    }
+  }
+  return [];
+}
+
+// Fingerprint of a result, independent of key order: carried results must stay as they were.
+const fingerprint = (value) => JSON.stringify(value, (_key, v) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b))) : v));
+const runStamp = (dir) => (basename(dir).match(/^\d{8}-\d{6}/) || [basename(dir)])[0];
+
+// A retest of chosen cases (run new --retest --only): the results of every other case come from the previous
+// run as they were, with their findings and evidence, marked carried_from. Code does this, not the model, so
+// nothing is re-judged; the tester runs only the chosen cases.
+function carry(args) {
+  const runDir = requireRun(args);
+  const run = readJson(join(runDir, 'run.json'));
+  if (!run.retest_of || !Array.isArray(run.only) || !run.only.length) fail('carry works on a retest started with --only');
+  const previousDir = run.retest_of;
+  let previous;
+  try {
+    previous = readJson(join(previousDir, 'results.json'));
+  } catch {
+    fail(`the previous run has no readable results.json: ${previousDir}`);
+  }
+  const stamp = runStamp(previousDir);
+  const resultsPath = join(runDir, 'results.json');
+  const current = existsSync(resultsPath) ? readJson(resultsPath) : { cases: [], findings: [] };
+  let planIds = null;
+  try {
+    planIds = new Set(readJson(join(runDir, 'plan.json')).cases.map((c) => c.id));
+  } catch {
+    // no plan yet: carry every case of the previous run that is not chosen
+  }
+  const chosen = new Set(run.only);
+  const carriedCases = (previous.cases || []).filter((c) => c?.id && !chosen.has(c.id) && (!planIds || planIds.has(c.id)));
+  const carriedIds = new Set(carriedCases.map((c) => c.id));
+  const carriedFindings = (previous.findings || []).filter((f) => f?.id && carriedIds.has(f.case));
+  // Evidence lives under evidence/<ID>/: copy every directory a carried result points to.
+  const dirs = new Set();
+  for (const item of [...carriedCases, ...carriedFindings]) {
+    for (const path of [...(item.evidence || []), item.repro, item.human_steps].filter((p) => typeof p === 'string')) {
+      const match = path.match(/^evidence\/([^/]+)\//);
+      if (match) dirs.add(match[1]);
+    }
+    if (item.case) dirs.add(item.case);
+    if (carriedIds.has(item.id)) dirs.add(item.id);
+  }
+  const copied = [];
+  for (const dir of dirs) {
+    const from = join(previousDir, 'evidence', dir);
+    if (!existsSync(from)) continue;
+    cpSync(from, join(runDir, 'evidence', dir), { recursive: true });
+    copied.push(dir);
+  }
+  const mark = (item) => ({ ...item, carried_from: stamp });
+  const keepCase = (c) => !carriedIds.has(c.id);
+  const keepFinding = (f) => !carriedFindings.some((x) => x.id === f.id);
+  const results = {
+    ...current,
+    cases: [...carriedCases.map(mark), ...(current.cases || []).filter(keepCase)],
+    findings: [...carriedFindings.map(mark), ...(current.findings || []).filter(keepFinding)],
+    carried: { from: stamp, cases: [...carriedIds], findings: carriedFindings.map((f) => f.id) },
+  };
+  writeJson(resultsPath, results);
+  // What check compares against: a carried result the tester changed or removed is an issue.
+  writeJson(join(runDir, 'carried.json'), {
+    from: stamp,
+    cases: Object.fromEntries(results.cases.filter((c) => c.carried_from).map((c) => [c.id, fingerprint(c)])),
+    findings: Object.fromEntries(results.findings.filter((f) => f.carried_from).map((f) => [f.id, fingerprint(f)])),
+  });
+  print({ ok: true, from: stamp, only: run.only, carried_cases: [...carriedIds], carried_findings: carriedFindings.map((f) => f.id), evidence_dirs: copied });
 }
 
 function closeActive(qaDir, runDir = null) {
@@ -834,6 +931,25 @@ function validate(runDir) {
       issues.push('results.json: created_data must be a list of descriptions');
     }
     for (const id of planned) if (!seen.has(id)) issues.push(`results.json: no result for planned case ${id}`);
+    // A retest of chosen cases: results carried from the previous run stay exactly as qa-loop carry wrote them.
+    const carriedPath = join(runDir, 'carried.json');
+    if (existsSync(carriedPath)) {
+      let carried = null;
+      try {
+        carried = readJson(carriedPath);
+      } catch {
+        issues.push('carried.json is unreadable: run qa-loop carry again');
+      }
+      const byId = (list) => new Map((list || []).map((x) => [x.id, x]));
+      const now = { cases: byId(results.cases), findings: byId(results.findings) };
+      for (const kind of ['cases', 'findings']) {
+        for (const [id, print_] of Object.entries(carried?.[kind] || {})) {
+          const item = now[kind].get(id);
+          if (!item) issues.push(`results.json: carried ${kind === 'cases' ? 'case' : 'finding'} ${id} was removed (carried results stay as they were)`);
+          else if (fingerprint(item) !== print_) issues.push(`results.json: carried ${kind === 'cases' ? 'case' : 'finding'} ${id} was changed (test only the chosen cases)`);
+        }
+      }
+    }
     const findingIds = new Set();
     for (const f of results.findings || []) {
       const where = `results.json finding ${f.id || '?'}`;
@@ -925,6 +1041,8 @@ function verdict(args) {
     assumptions: normalized.assumptions.map((a) => ({ id: a.id, text: a.text, cases: a.cases })),
     limits: normalized.limits,
     unattended: Boolean(run.unattended),
+    scope: Array.isArray(run.only) ? run.only : [],
+    carried: res.carried || null,
     problems: normalized.problems,
     validation_issues: issues,
     redaction,
@@ -934,7 +1052,7 @@ function verdict(args) {
   writeJson(join(runDir, 'verdict.json'), {
     ...summary,
     computed_at: new Date().toISOString(),
-    cases: normalized.cases.map((c) => ({ id: c.id, level: c.level, status: c.status, status_reason: c.status_reason })),
+    cases: normalized.cases.map((c) => ({ id: c.id, level: c.level, status: c.status, status_reason: c.status_reason, ...(c.carried_from ? { carried_from: c.carried_from } : {}) })),
   });
   print({ ok: true, ...summary });
 }
@@ -964,8 +1082,10 @@ function progress(args) {
   const plan = optional('plan.json');
   const results = optional('results.json');
   const outcome = optional('verdict.json');
-  const planned = new Set((plan?.cases || []).map((c) => c.id));
-  const done = new Set((results?.cases || []).filter((c) => planned.has(c.id) && CASE_STATUSES.includes(c.status)).map((c) => c.id)).size;
+  // A retest of chosen cases counts only those: carried results are not this run's work.
+  const only = Array.isArray(run.only) && run.only.length ? new Set(run.only) : null;
+  const planned = new Set((plan?.cases || []).map((c) => c.id).filter((id) => !only || only.has(id)));
+  const done = new Set((results?.cases || []).filter((c) => planned.has(c.id) && !c.carried_from && CASE_STATUSES.includes(c.status)).map((c) => c.id)).size;
   const phase = outcome ? 'done' : !plan ? 'planning' : text(results?.finished_at) ? 'verdict' : 'testing';
   print({
     ok: true,
@@ -978,6 +1098,7 @@ function progress(args) {
     mode: run.mode ?? null,
     unattended: Boolean(run.unattended),
     retest: Boolean(run.retest_of),
+    only: only ? [...only] : null,
     started_at: run.created_at ?? null,
   });
 }
@@ -1056,6 +1177,7 @@ const commands = {
   assist: () => assist(args),
   evidence: () => evidence(args),
   check: () => check(args),
+  carry: () => carry(args),
   progress: () => progress(args),
   verdict: () => verdict(args),
   redact: () => redactRun(args),

@@ -14,6 +14,7 @@ The orchestrator gives you a **run directory** (`RUN`). Everything you need is t
 - `plan.json` — the cases to execute, with roles, setup, approved data changes (`mutations`) and budgets.
 - `env.json` — base URL, allowed hosts, roles (saved login state and identity `marker`), safety rules, data notes, and whether the environment is `local`.
 - `previous-results.json` — only on a retest. Run the previous `repro` scripts and the failed and unresolved cases first.
+- On a **retest of chosen cases** the prompt names the cases to run, and `results.json` already holds the other cases' results carried from the previous run (`carried_from`, listed in `carried.json`). Run only the named cases. Keep every carried case and finding exactly as it is: start from the existing `results.json` and add or replace only the named cases' results. `qa-loop check` reports a carried result you changed or removed. For a named case you may use other data than the previous run did, following its `setup`, `ticket.md` and the data notes.
 
 ## Hard rules
 
@@ -151,6 +152,8 @@ Report what you notice beyond a case's expected result as **findings**:
 - `category`: `functional`, `security`, `ux`, `content`, `visual`, `performance`, `console`, `accessibility` or `links`.
 - `related_to_change`: `yes` when it involves what the ticket changes, `no` when it is clearly elsewhere and likely pre-existing, `unknown` otherwise.
 - A BUG needs the same replay as a FAIL: `reproductions: 2`, steps and evidence.
+
+**Check the record before you blame the change.** When a failure is tied to one record (an order, a user, a document, a product), first check through the API or the app that the record exists and is complete, e.g. that the order's details endpoint returns it. A record that doesn't exist or is broken is a test-data problem, not the change: pick another record for the case and note the bad one in `coverage_notes`, or, when the app's handling of it is worth reporting, report a BUG with `related_to_change: "no"` that says the record is missing. Example: a list of complaints on staging pointed to an order the orders API did not return (`{"success": false, "order": null}`); its preview crashed, and that crash had nothing to do with the ticket under test.
 
 **Facts and guesses stay apart.** `actual` holds only what you observed. A suspected cause goes in `hypothesis`, which the report labels as unverified. A console error message alone doesn't prove an operation failed, so check the UI or the state. Something seen once is not confirmed.
 
