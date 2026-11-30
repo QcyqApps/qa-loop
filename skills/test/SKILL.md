@@ -2,7 +2,7 @@
 name: test
 description: Independent QA of a ticket in a real browser. Reads a Jira ticket (or a ticket file), asks for missing context, plans acceptance, exploratory and regression checks, runs them through a separate tester agent with evidence (trace, screenshots, console, network), and returns a rule-based verdict (ACCEPT / REJECT / NEEDS DECISION / UNTESTABLE) that can be posted back to Jira.
 when_to_use: Use when the user asks, in any language, to test, QA, verify or accept a ticket, e.g. "test PROJ-123", "QA this ticket", "does PROJ-123 meet its acceptance criteria", "przetestuj PROJ-123".
-argument-hint: "<JIRA-KEY | path/to/ticket.md> [--quick | --deep] [--retest] [--watch] [--unattended]"
+argument-hint: "<JIRA-KEY | path/to/ticket.md> [--quick | --deep] [--retest [--only AC-2,AC-5]] [--watch] [--unattended]"
 allowed-tools: Bash(qa-loop *) Bash(playwright-cli *)
 ---
 
@@ -46,7 +46,7 @@ Run `qa-loop preflight --from <ticket file, or the current directory>`.
 Create the run:
 
 ```bash
-qa-loop run new --ticket <KEY or file> --from <ticket file or cwd> --mode <mode> --lang <config.language> [--retest]
+qa-loop run new --ticket <KEY or file> --from <ticket file or cwd> --mode <mode> --lang <config.language> [--retest [--only <ids>]]
 ```
 
 It returns `run_dir`. From now until `qa-loop verdict`, a hook keeps product files read-only, so the results describe the code that was actually tested. If you abandon the run, end it with `qa-loop run close`.
@@ -91,6 +91,7 @@ Show the plan as a compact table (ID, level, what, role, budget) with the total 
 3. Launch the agent `qa-loop:qa-tester` in the **foreground** with only this prompt:
    `RUN = <absolute run_dir>. Ticket key: <KEY>. Execute plan.json following your instructions.`
    On a retest, add `Retest: previous-results.json is in RUN; run the previous repro scripts and failed cases first.`
+   On a retest of chosen cases (`--only`), add instead `Retest of chosen cases: run only <ids>. results.json already holds the other cases carried from the previous run (carried_from): keep them exactly as they are.`
 4. If it returns `STATUS: NEEDS_INPUT`, handle its `ASSIST` items first, then its questions. Then resume the same agent with SendMessage: the outcomes and answers plus "Continue." Repeat until `STATUS: DONE`.
    - **ASSIST**: the tester needs a human to do one step in its browser session. Ask "<task>?" with the options "I'll do it in the browser (recommended)" and "Skip: the case stays BLOCKED". On "I'll do it":
      1. Run `qa-loop assist start --run <run_dir> --case <case> --session <session>`. It starts recording the session and opens the live view on it. If `live_view` is null, nobody can take control: run `assist stop` and tell the tester the assist isn't possible here.
@@ -147,14 +148,25 @@ Finish with a short message: the verdict and reason, the acceptance table, the t
    - A ticket without acceptance criteria: derive them from the description and the diff, and add one open question that asks to confirm them, naming all of them.
    - The environment is the config's default one: the caller deploys before it starts the run.
 5. **Plan** (step 4). Don't show it for approval. Data changes are approved only when the config has `unattended.data_changes: true`, and then only within `safety`, with `test_data_prefix`. Otherwise leave out every `mutations` list: cases that need a change end up BLOCKED.
-6. **Environment** (step 5.1). Don't ask about an unreachable app or a missing or old login. Write what limits the run into `plan.json` → `limits`. If the app is unreachable, skip the tester and go to the verdict: the cases count as not run. Otherwise launch the tester. Cases of a role without a valid login end up BLOCKED.
-7. **Tester** (step 5.3). Add to its prompt: `Unattended run: no human can assist or answer. Don't ask for assists: mark such cases BLOCKED. Ask a question only when no option is safe to assume.` When it returns NEEDS_INPUT anyway:
+6. **Retest of chosen cases.** With `--only`, follow [Retest of chosen cases](#retest-of-chosen-cases---only). When `run new` returns `only_ignored`, record it in `plan.json` → `limits` and test the whole plan.
+7. **Environment** (step 5.1). Don't ask about an unreachable app or a missing or old login. Write what limits the run into `plan.json` → `limits`. If the app is unreachable, skip the tester and go to the verdict: the cases count as not run. Otherwise launch the tester. Cases of a role without a valid login end up BLOCKED.
+8. **Tester** (step 5.3). Add to its prompt: `Unattended run: no human can assist or answer. Don't ask for assists: mark such cases BLOCKED. Ask a question only when no option is safe to assume.` When it returns NEEDS_INPUT anyway:
    - Answer each ASSIST with `ASSIST <case> not done: unattended run, no human available.`
    - Answer each question with its recommended option only when that option adds no data change and stays within the plan. Otherwise answer `No answer in an unattended run: leave the affected cases unresolved and record the question as a QUESTION finding.`
    - Resume it at most 3 times. After that, resume once with `Finish: save results.json, run qa-loop check, return STATUS.` and go on.
-8. **Verdict** (step 6). Run `qa-loop verdict` once. Don't write `decisions.json`: open questions and NEEDS_DECISION stay for a human. If the verdict is NEEDS_DECISION, end the run with `qa-loop run close`.
-9. **Skip steps 7 and 8.** No Jira, no `.qa/knowledge.md`, no handoff. Finish with one line: the verdict, its reason and the path to `report.md`.
+9. **Verdict** (step 6). Run `qa-loop verdict` once. Don't write `decisions.json`: open questions and NEEDS_DECISION stay for a human. If the verdict is NEEDS_DECISION, end the run with `qa-loop run close`.
+10. **Skip steps 7 and 8.** No Jira, no `.qa/knowledge.md`, no handoff. Finish with one line: the verdict, its reason and the path to `report.md`.
 
 ## Retest
 
 With `--retest`, `run new` returns `previous_run`. Copy its `plan.json` into the new run (update it if the ticket changed), copy its `results.json` as `previous-results.json`, and copy its `evidence/*/repro.js` scripts to the same paths. Keep the exploratory charters that produced findings. Acceptance cases always run again, because a fix can break something else.
+
+### Retest of chosen cases (`--only`)
+
+`--only AC-4,AC-11` (comma-separated case ids of the previous run, with `--retest`) tests again only those cases, e.g. when a case was blocked by bad test data or a human wants a second look. The results of every other case are carried from the previous run as they were.
+
+1. `run new … --retest --only <ids>` records `only` in `run.json`. Unknown ids stop it with the list of valid ones. Without a previous run it returns `only_ignored` and the whole plan runs: say so to the user (unattended: put it in `plan.json` → `limits`).
+2. Copy the previous `plan.json`, `results.json` (as `previous-results.json`) and repro scripts as for any retest. Update only the chosen cases: their setup and data may change following the user's notes, `.qa/knowledge.md` and what the previous run learned (e.g. pick another record when the previous one did not exist). Don't add or rewrite the other cases.
+3. Run `qa-loop carry --run <run_dir>` before the tester. It copies the other cases' results, their findings and their evidence into the new run, marked `carried_from`, and records them in `carried.json`. Code does this, not you: carried results are not re-judged.
+4. Launch the tester with the chosen ids (step 5.3). `qa-loop check` reports a carried result that was changed or removed.
+5. The verdict counts carried results like fresh ones; the report marks them ("carried over from …") and lists the scope.

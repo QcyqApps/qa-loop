@@ -11,6 +11,7 @@
 | `env.json` | orchestrator | environment, roles and safety, for the tester |
 | `results.json` | tester | facts with evidence (schema in the qa-tester agent) |
 | `decisions.json` | orchestrator | the human's decisions on findings and unresolved cases |
+| `carried.json` | `qa-loop carry` | retest of chosen cases only: fingerprints of the results carried from the previous run, which `qa-loop check` compares against |
 | `verdict.json`, `report.md`, `jira-comment.md` | `qa-loop verdict` | the outcome |
 
 ## plan.json
@@ -163,6 +164,17 @@ Cases take one of two:
 - `done`: `verdict.json` exists, and `verdict` holds it.
 
 Without a run, it exits with `ok: false` and the error `no run for ticket <KEY>`.
+
+## Retest of chosen cases
+
+`qa-loop run new --retest --only AC-4,AC-11` records `"only": ["AC-4", "AC-11"]` in `run.json` (`null` otherwise). `qa-loop carry --run DIR` then writes into `results.json`:
+
+- every case of the previous run that is not in `only` (and is still in `plan.json`), unchanged, plus `"carried_from": "<previous run stamp RRRRMMDD-GGMMSS>"`;
+- the previous findings whose `case` is one of those carried cases, the same way;
+- `"carried": { "from": "<stamp>", "cases": [...], "findings": [...] }`;
+- the evidence directories those results point to, copied to the same paths in the new run.
+
+`verdict.json` adds `scope` (the `only` list, empty for a full run), `carried` (as in `results.json`) and `carried_from` on each carried entry of `cases`. `qa-loop progress` counts only the `only` cases in `done` and `total`.
 
 ## results.json additions
 

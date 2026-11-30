@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0 — 2026-11-30
+
+Retest of chosen cases.
+
+- `/qa-loop:test <KEY> --retest --only AC-4,AC-11` tests again only the named cases of the previous run, also unattended. Unknown ids stop the run with the valid ones; without a previous run the whole plan runs (`only_ignored`).
+- New command `qa-loop carry --run DIR`: copies the other cases' results, their findings and evidence from the previous run, marked `carried_from`, and records them in `carried.json`. `qa-loop check` reports a carried result that was changed or removed.
+- The verdict counts carried results like fresh ones. `verdict.json` adds `scope`, `carried` and `carried_from` per case; the report and the Jira comment list the scope and mark carried results.
+- `qa-loop progress` counts only the chosen cases of such a retest, and returns `only`.
+- New tester rule: before blaming the change for a failure tied to one record, check that the record exists and is complete; a missing record is test data, reported with `related_to_change: "no"` or replaced by another record.
+
 ## 0.3.0 — 2026-11-30
 
 Unattended runs, for CI and other runs nobody watches.

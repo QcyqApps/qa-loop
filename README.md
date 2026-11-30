@@ -97,6 +97,7 @@ Run `/qa-loop:setup` once per project. It does three things:
 | `/qa-loop:test PROJ-123 --deep` | more regression, exploratory and API checks |
 | `/qa-loop:test path/to/ticket.md` | a ticket from a file |
 | `/qa-loop:test PROJ-123 --retest` | after a fix: the previous repro scripts and failed cases first, then everything again |
+| `/qa-loop:test PROJ-123 --retest --only AC-4,AC-11` | test again only these cases of the previous run; the other results are carried over as they were (see [Retest of chosen cases](#retest-of-chosen-cases)) |
 | `/qa-loop:test PROJ-123 --watch` | the same run, with a live view of the tester's browser sessions (`watch: true` in the config makes it the default) |
 | `/qa-loop:test path/to/PROJ-123.md --unattended` | nobody watching, e.g. in CI: no questions and no plan approval (see [Unattended runs](#unattended-runs-ci)) |
 
@@ -120,7 +121,18 @@ What changes without a person:
 - **Nothing leaves the machine.** No Jira comment, no status change, no writes to `.qa/knowledge.md`, no live view. The caller reads `verdict.json`, `report.md`, `jira-comment.md` and `results.json` from the run directory.
 - **Progress.** While the run works, `qa-loop progress --ticket PROJ-123` prints the phase (`planning`, `testing`, `verdict`, `done`), the number of cases with a result out of the planned ones, and the verdict once there is one.
 
-For a retest, put the previous run's directory back under `.qa/runs/<KEY>/` and add `--retest`.
+For a retest, put the previous run's directory back under `.qa/runs/<KEY>/` (its name must start with the `YYYYMMDD-HHMMSS` stamp) and add `--retest`, optionally with `--only`.
+
+## Retest of chosen cases
+
+Sometimes only some cases need another run: one was blocked because the test data was wrong (an order that didn't exist), or a person wants a second look at one criterion, and nothing in the code changed. `--retest --only AC-4,AC-11` tests again just those cases of the previous run.
+
+- `qa-loop carry` (the skill runs it) copies the results of every other case from the previous run, with their findings and evidence, marked `carried_from` with the previous run's stamp. Code does this, so carried results are not re-judged, and `qa-loop check` reports any the tester changed or removed.
+- The tester runs only the chosen cases and may use other data for them, following your notes and `.qa/knowledge.md`.
+- The verdict counts carried results like fresh ones. The report and the Jira comment list the scope and mark each carried result ("carried over from …"). `qa-loop progress` counts only the chosen cases.
+- Unknown ids stop the run with the list of valid ones. Without a previous run, `--only` is ignored and the whole plan runs.
+
+After a code fix, prefer a full `--retest`: a fix can break what passed before.
 
 ## Examples
 
