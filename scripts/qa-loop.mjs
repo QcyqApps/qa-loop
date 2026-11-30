@@ -11,7 +11,7 @@ import { probeUrl } from './lib/probe.mjs';
 
 const USAGE = `qa-loop <command> [options]
   preflight [--from PATH]                       project, config, git and tool status
-  run new --ticket KEY [--from PATH] [--mode quick|standard|deep] [--lang pl|en] [--retest]
+  run new --ticket KEY [--from PATH] [--mode quick|standard|deep] [--lang pl|en] [--retest] [--unattended]
   context --run DIR [--pr URL]... [--base REF]  changed files and the areas they touch
   run close [--from PATH]                       end an abandoned run (product files become editable again)
   env --run DIR | [--url URL] [--state FILE]... app reachability, saved logins; with --run also the browser network guard
@@ -22,6 +22,7 @@ const USAGE = `qa-loop <command> [options]
                                                 a human acts in the tester's session: record it, then save the steps (secrets masked)
   evidence --run DIR --case ID                  pack the latest playwright-cli trace into evidence/ID/trace.zip
   check --run DIR                               validate plan.json and results.json
+  progress --ticket KEY [--from PATH]           phase and case counts of the ticket's newest run
   verdict --run DIR                             redact evidence, compute the verdict, write report.md and jira-comment.md
   redact --run DIR                              re-apply secret redaction to every file in evidence/
   trace PATH [--port N]                         open a trace.zip in the trace viewer bundled with playwright-cli`;
@@ -225,6 +226,7 @@ function runNew(args) {
     run_dir_rel: relative(project.root, runDir),
     git: gitInfo(project.root),
     retest_of: args.retest && previous ? join(ticketDir, previous) : null,
+    unattended: Boolean(args.unattended),
   };
   writeJson(join(runDir, 'run.json'), run);
   // While this marker exists, the guard hook keeps product files read-only.
@@ -748,6 +750,38 @@ function loadJson(path, issues, label) {
   }
 }
 
+// Unattended runs record what a human would have been asked: interpretations made without
+// asking (assumptions), questions that decide PASS/FAIL of acceptance cases (open_questions),
+// and what limited the run before the tester started (limits).
+function validatePlanNotes(plan, caseIds, issues) {
+  const acceptance = new Set((plan.cases || []).filter((c) => c.level === 'acceptance').map((c) => c.id));
+  const list = (name) => {
+    if (plan[name] === undefined) return [];
+    if (Array.isArray(plan[name])) return plan[name];
+    issues.push(`plan.json: ${name} must be a list`);
+    return [];
+  };
+  for (const a of list('assumptions')) {
+    if (typeof a === 'string' ? !text(a) : !text(a?.text)) issues.push('plan.json: every assumption needs text');
+    for (const id of (typeof a === 'object' && Array.isArray(a?.cases) ? a.cases : [])) {
+      if (!caseIds.has(id)) issues.push(`plan.json assumption ${a.id || '?'}: unknown case ${id}`);
+    }
+  }
+  const questionIds = new Set();
+  for (const q of list('open_questions')) {
+    const where = `plan.json question ${q?.id || '?'}`;
+    if (!text(q?.id)) issues.push('plan.json: an open question has no id');
+    else if (questionIds.has(q.id)) issues.push(`plan.json: duplicate question id ${q.id}`);
+    questionIds.add(q?.id);
+    if (!text(q?.question)) issues.push(`${where}: question is required`);
+    if (q?.cases !== undefined && !Array.isArray(q.cases)) issues.push(`${where}: cases must be a list of acceptance case ids`);
+    for (const id of Array.isArray(q?.cases) ? q.cases : []) {
+      if (!acceptance.has(id)) issues.push(`${where}: ${id} is not an acceptance case in the plan`);
+    }
+  }
+  for (const l of list('limits')) if (!text(l)) issues.push('plan.json: limits must be a list of descriptions');
+}
+
 function validate(runDir) {
   const issues = [];
   const plan = loadJson(join(runDir, 'plan.json'), issues, 'plan.json');
@@ -771,6 +805,7 @@ function validate(runDir) {
       if (c.mutations !== undefined && !(Array.isArray(c.mutations) && c.mutations.every(text))) issues.push(`plan.json ${c.id}: mutations must be a list of descriptions`);
     }
     if (!(plan.cases || []).some((c) => c.level === 'acceptance')) issues.push('plan.json: no acceptance cases');
+    validatePlanNotes(plan, ids, issues);
   }
 
   if (results) {
@@ -886,6 +921,10 @@ function verdict(args) {
     acceptance: countBy(acceptance, 'status'),
     other: countBy(normalized.cases.filter((c) => c.level !== 'acceptance'), 'status'),
     findings: normalized.findings.map((f) => ({ id: f.id, type: f.type, severity: f.severity, state: f.state, confirmed: f.confirmed, related_to_change: f.related_to_change, title: f.title })),
+    questions: normalized.questions.map((q) => ({ id: q.id, question: q.question, cases: q.cases, assumed: q.assumed ?? null, options: q.options ?? [], state: q.state })),
+    assumptions: normalized.assumptions.map((a) => ({ id: a.id, text: a.text, cases: a.cases })),
+    limits: normalized.limits,
+    unattended: Boolean(run.unattended),
     problems: normalized.problems,
     validation_issues: issues,
     redaction,
@@ -898,6 +937,49 @@ function verdict(args) {
     cases: normalized.cases.map((c) => ({ id: c.id, level: c.level, status: c.status, status_reason: c.status_reason })),
   });
   print({ ok: true, ...summary });
+}
+
+// Progress of a ticket's newest run, for callers that poll while the skill works (CI):
+// planning until plan.json exists, testing while results come in (the tester saves
+// results.json after every case), verdict once the tester finished, done with verdict.json.
+function progress(args) {
+  const ticket = text(args.ticket);
+  if (!ticket) fail('--ticket is required (Jira key or ticket file name)');
+  const key = safeId(basename(ticket).replace(/\.(md|txt)$/i, ''));
+  const project = findProject(args.from);
+  const ticketDir = join(project.root, '.qa', 'runs', key);
+  const latest = existsSync(ticketDir)
+    ? readdirSync(ticketDir).filter((n) => /^\d{8}-\d{6}/.test(n) && existsSync(join(ticketDir, n, 'run.json'))).sort().pop()
+    : null;
+  if (!latest) fail(`no run for ticket ${key}`, { ticket: key, project_root: project.root, phase: null });
+  const runDir = join(ticketDir, latest);
+  const optional = (name) => {
+    try {
+      return existsSync(join(runDir, name)) ? readJson(join(runDir, name)) : null;
+    } catch {
+      return null; // a file being written right now; the next poll reads it
+    }
+  };
+  const run = optional('run.json') || {};
+  const plan = optional('plan.json');
+  const results = optional('results.json');
+  const outcome = optional('verdict.json');
+  const planned = new Set((plan?.cases || []).map((c) => c.id));
+  const done = new Set((results?.cases || []).filter((c) => planned.has(c.id) && CASE_STATUSES.includes(c.status)).map((c) => c.id)).size;
+  const phase = outcome ? 'done' : !plan ? 'planning' : text(results?.finished_at) ? 'verdict' : 'testing';
+  print({
+    ok: true,
+    ticket: key,
+    run_dir: runDir,
+    phase,
+    done,
+    total: planned.size,
+    verdict: outcome?.verdict ?? null,
+    mode: run.mode ?? null,
+    unattended: Boolean(run.unattended),
+    retest: Boolean(run.retest_of),
+    started_at: run.created_at ?? null,
+  });
 }
 
 function watch(args) {
@@ -974,6 +1056,7 @@ const commands = {
   assist: () => assist(args),
   evidence: () => evidence(args),
   check: () => check(args),
+  progress: () => progress(args),
   verdict: () => verdict(args),
   redact: () => redactRun(args),
   trace: () => trace(args),

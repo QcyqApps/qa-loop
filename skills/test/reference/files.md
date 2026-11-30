@@ -4,7 +4,7 @@
 
 | File | Written by | Purpose |
 |---|---|---|
-| `run.json` | `qa-loop run new`, `qa-loop context` | ticket, mode, language, git and PR context |
+| `run.json` | `qa-loop run new`, `qa-loop context` | ticket, mode, language, `unattended`, git and PR context |
 | `ticket.md` | orchestrator | the requirement: the tester's only source of expected behavior |
 | `context.json` | `qa-loop context` | changed files and the areas they touch (orchestrator only) |
 | `plan.json` | orchestrator | the cases |
@@ -63,6 +63,34 @@
 
 Required: `cases[].id` (unique), `level` (`acceptance` | `exploratory` | `regression`) and `title`. Acceptance cases also need `expected`. Optional: `surface` (`browser`, the default, or `api`) and `mutations` (the data changes the user approved). Use the IDs `AC-n`, `RG-n` and `EX-n`.
 
+### Plan notes (unattended runs)
+
+An unattended run can't ask, so it records in `plan.json` what it would have asked. All three fields are optional, and `qa-loop check` validates them:
+
+```json
+{
+  "assumptions": [
+    { "id": "A-1", "text": "\"Disabled\" users exclude archived ones, as in the user list legend", "cases": ["AC-2"] }
+  ],
+  "open_questions": [
+    {
+      "id": "Q-1",
+      "question": "Should the default view also show orders in status Paid?",
+      "cases": ["AC-3"],
+      "assumed": "No: only status New, as the ticket says",
+      "options": ["Only New", "New and Paid"]
+    }
+  ],
+  "limits": ["Role restricted has no saved login: its cases are blocked"]
+}
+```
+
+- **`assumptions`**: interpretations made in place of a question. A plain string works too. They change nothing in the verdict, and the report and the Jira comment list them.
+- **`open_questions`**: questions only a human can answer. `cases` names the acceptance cases whose PASS or FAIL depends on the answer. While a question is open, those cases can't reject or accept the ticket, and the verdict is NEEDS_DECISION (`plan_questions`). A question without `cases` still needs an answer. `assumed` is the interpretation that was tested.
+- **`limits`**: what limited the run before the tester started, e.g. an unreachable app or a missing login. They are listed under "Not tested and limits".
+
+`verdict.json` repeats them as `questions` (with `state`), `assumptions` and `limits`, next to `unattended`.
+
 ## env.json
 
 ```json
@@ -114,6 +142,8 @@ Copy only what the tester needs from `.qa/config.yml` for the chosen environment
 }
 ```
 
+A human answers an open plan question with `"questions": { "Q-1": { "decision": "resolved", "note": "Only New, confirmed by the product owner" } }`. The cases that depend on it then count by their own results and decisions.
+
 Findings take one of three decisions:
 - `block`: rejects the ticket,
 - `follow_up`: a real issue for a separate ticket,
@@ -122,6 +152,17 @@ Findings take one of three decisions:
 Cases take one of two:
 - `waive`: the human accepts the risk,
 - `fail`.
+
+## Progress while a run works
+
+`qa-loop progress --ticket <KEY> [--from <dir>]` reads the ticket's newest run and prints `{ "run_dir", "phase", "done", "total", "verdict", "mode", "unattended", "retest", "started_at" }`. The phases are:
+
+- `planning`: no `plan.json` yet;
+- `testing`: the tester is saving results (`done` of `total` planned cases have one);
+- `verdict`: the tester finished (`results.json` → `finished_at`), and the verdict isn't computed yet;
+- `done`: `verdict.json` exists, and `verdict` holds it.
+
+Without a run, it exits with `ok: false` and the error `no run for ticket <KEY>`.
 
 ## results.json additions
 

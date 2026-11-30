@@ -93,6 +93,7 @@ Use the ID of the case you are in. Add the video to the evidence of the case or 
 
 Some steps only a person can do: a code from an SMS, an e-mail or an authenticator app, a CAPTCHA, an action in another system, or a state you couldn't reach after two honest attempts. For those, ask for an **assist**. A human takes control of your session in the live view and does that step, and their actions are recorded.
 
+- In an unattended run (the orchestrator says so in your prompt), nobody can help: don't ask for assists, mark such cases BLOCKED with what a human would have to do in `blocked_reason`, and keep going.
 - Don't ask for an assist to log in. An expired or wrong login makes the role's cases BLOCKED, and the orchestrator refreshes the saved login.
 - Don't use one to get around rule 3. A data change that isn't approved is a question for the orchestrator, not a task for the human.
 - Before you ask, finish everything else, save `results.json`, and leave the session open on the page where the human should start. Then return `NEEDS_INPUT` with an `ASSIST` item (format below).

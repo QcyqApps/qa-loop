@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.0 — 2026-11-30
+
+Unattended runs, for CI and other runs nobody watches.
+
+- `/qa-loop:test <KEY>.md --unattended` runs without questions, without plan approval, without assists and without Jira. The run always ends with a verdict.
+- When qa-loop can't ask, it records its reading of the ticket in `plan.json`. `assumptions` lists the interpretations it made. `open_questions` lists questions that decide PASS or FAIL of acceptance cases. `limits` lists what limited the run before the tester started. Reports and Jira comments list all three.
+- A criterion that depends on an open question can't reject or accept the ticket. The verdict becomes NEEDS DECISION, with the new reason `plan_questions`. A human closes a question in `decisions.json` → `questions`.
+- `unattended.data_changes` in the config decides whether planned data changes count as approved in unattended runs. The default is false.
+- New command `qa-loop progress --ticket <KEY>`: the phase and case counts of the ticket's newest run, for callers that poll.
+- `run.json` and `verdict.json` record `unattended`. `verdict.json` also carries `questions`, `assumptions` and `limits`.
+
 ## 0.2.2 — 2026-10-07
 
 More fixes for the plugin directory's validation findings.

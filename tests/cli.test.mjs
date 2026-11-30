@@ -163,3 +163,124 @@ test('preflight finds the nearest .qa/config.yml', () => {
   const info = run(['preflight', '--from', join(project, 'tickets', 'T-1.md')], tmpdir());
   assert.equal(info.config, join(project, '.qa', 'config.yml'));
 });
+
+test('progress follows the newest run of a ticket: planning, testing, verdict, done', () => {
+  const project = mkdtempSync(join(tmpdir(), 'qa-loop-'));
+  mkdirSync(join(project, '.qa'));
+  writeFileSync(join(project, '.qa', 'config.yml'), 'language: pl\n');
+  const runRaw = (args) => {
+    try {
+      return { code: 0, out: JSON.parse(execFileSync('node', [CLI, ...args], { cwd: project, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })) };
+    } catch (error) {
+      return { code: error.status, out: JSON.parse(error.stdout) };
+    }
+  };
+
+  const none = runRaw(['progress', '--ticket', 'BO-7', '--from', project]);
+  assert.equal(none.code, 1);
+  assert.equal(none.out.ok, false);
+  assert.match(none.out.error, /no run for ticket BO-7/);
+
+  // A ticket file named after the key gives the same key as the key itself.
+  writeFileSync(join(project, 'BO-7.md'), '# BO-7');
+  const created = run(['run', 'new', '--ticket', join(project, 'BO-7.md'), '--from', project, '--unattended', '--mode', 'quick', '--lang', 'pl'], project);
+  assert.equal(created.key, 'BO-7');
+  assert.equal(created.unattended, true);
+  assert.equal(JSON.parse(readFileSync(join(created.run_dir, 'run.json'), 'utf8')).unattended, true);
+
+  const at = () => run(['progress', '--ticket', 'BO-7', '--from', project], project);
+  assert.deepEqual(
+    (({ phase, done, total, verdict, mode, unattended }) => ({ phase, done, total, verdict, mode, unattended }))(at()),
+    { phase: 'planning', done: 0, total: 0, verdict: null, mode: 'quick', unattended: true },
+  );
+  assert.equal(at().run_dir, created.run_dir);
+
+  const dir = created.run_dir;
+  const cases = [
+    { id: 'AC-1', level: 'acceptance', title: 'Lista', expected: '10 wierszy' },
+    { id: 'AC-2', level: 'acceptance', title: 'Filtr', expected: 'tylko wyłączeni' },
+  ];
+  writeFileSync(join(dir, 'plan.json'), JSON.stringify({ cases }));
+  assert.deepEqual([at().phase, at().done, at().total], ['testing', 0, 2]);
+
+  mkdirSync(join(dir, 'evidence', 'AC-1'), { recursive: true });
+  writeFileSync(join(dir, 'evidence', 'AC-1', 'a.png'), 'png');
+  const ac1 = { id: 'AC-1', status: 'PASS', assertion: '10 rows', evidence: ['evidence/AC-1/a.png'] };
+  writeFileSync(join(dir, 'results.json'), JSON.stringify({ started_at: '2026-11-30T10:00:00Z', cases: [ac1], findings: [] }));
+  assert.deepEqual([at().phase, at().done, at().total], ['testing', 1, 2]);
+
+  const ac2 = { id: 'AC-2', status: 'BLOCKED', blocked_reason: 'needs approval: create a user' };
+  writeFileSync(join(dir, 'results.json'), JSON.stringify({ started_at: '2026-11-30T10:00:00Z', finished_at: '2026-11-30T10:20:00Z', cases: [ac1, ac2], findings: [] }));
+  assert.deepEqual([at().phase, at().done], ['verdict', 2]);
+
+  const outcome = run(['verdict', '--run', dir], project);
+  assert.equal(outcome.verdict, 'NEEDS_DECISION');
+  assert.equal(outcome.unattended, true);
+  assert.deepEqual([at().phase, at().verdict], ['done', 'NEEDS_DECISION']);
+  assert.match(readFileSync(join(dir, 'report.md'), 'utf8'), /bez obsługi/);
+
+  // A newer run of the same ticket takes over.
+  const second = run(['run', 'new', '--ticket', 'BO-7', '--from', project, '--retest'], project);
+  assert.equal(second.retest_of, dir);
+  assert.deepEqual([at().run_dir, at().phase, at().retest], [second.run_dir, 'planning', true]);
+});
+
+test('check validates plan questions, assumptions and limits; the verdict carries them', () => {
+  const project = mkdtempSync(join(tmpdir(), 'qa-loop-'));
+  mkdirSync(join(project, '.qa'));
+  writeFileSync(join(project, '.qa', 'config.yml'), 'language: en\n');
+  const created = run(['run', 'new', '--ticket', 'T-5', '--from', project, '--unattended'], project);
+  const dir = created.run_dir;
+  const cases = [
+    { id: 'AC-1', level: 'acceptance', title: 'List', expected: '10 rows' },
+    { id: 'EX-1', level: 'exploratory', title: 'Filters' },
+  ];
+  writeFileSync(
+    join(dir, 'plan.json'),
+    JSON.stringify({ cases, open_questions: [{ id: 'Q-1', question: '', cases: ['EX-1'] }, { id: 'Q-1', question: 'ok?' }], assumptions: [{ text: '' }], limits: [''] }),
+  );
+  writeFileSync(join(dir, 'results.json'), JSON.stringify({ cases: [], findings: [] }));
+  const issues = run(['check', '--run', dir], project).issues;
+  for (const expected of [
+    'plan.json question Q-1: question is required',
+    'plan.json question Q-1: EX-1 is not an acceptance case in the plan',
+    'plan.json: duplicate question id Q-1',
+    'plan.json: every assumption needs text',
+    'plan.json: limits must be a list of descriptions',
+  ]) assert.ok(issues.includes(expected), `${expected} in ${JSON.stringify(issues)}`);
+
+  mkdirSync(join(dir, 'evidence', 'AC-1'), { recursive: true });
+  writeFileSync(join(dir, 'evidence', 'AC-1', 'a.png'), 'png');
+  writeFileSync(
+    join(dir, 'plan.json'),
+    JSON.stringify({
+      cases,
+      open_questions: [{ id: 'Q-1', question: 'Does an empty list count?', cases: ['AC-1'], assumed: 'no' }],
+      assumptions: ['Staging is the environment with the change'],
+      limits: ['Role viewer has no saved login'],
+    }),
+  );
+  writeFileSync(
+    join(dir, 'results.json'),
+    JSON.stringify({ cases: [{ id: 'AC-1', status: 'PASS', assertion: '10 rows', evidence: ['evidence/AC-1/a.png'] }, { id: 'EX-1', status: 'NOT_RUN', blocked_reason: 'budget' }], findings: [] }),
+  );
+  assert.equal(run(['check', '--run', dir], project).ok, true);
+  run(['verdict', '--run', dir], project);
+  const saved = JSON.parse(readFileSync(join(dir, 'verdict.json'), 'utf8'));
+  assert.equal(saved.verdict, 'NEEDS_DECISION');
+  assert.deepEqual(saved.reasons, [{ code: 'plan_questions', ids: ['Q-1'] }]);
+  assert.deepEqual(saved.questions, [{ id: 'Q-1', question: 'Does an empty list count?', cases: ['AC-1'], assumed: 'no', options: [], state: 'open' }]);
+  assert.deepEqual(saved.assumptions, [{ id: 'A-1', text: 'Staging is the environment with the change', cases: [] }]);
+  assert.deepEqual(saved.limits, ['Role viewer has no saved login']);
+  assert.equal(saved.unattended, true);
+  const jira = readFileSync(join(dir, 'jira-comment.md'), 'utf8');
+  assert.match(jira, /Questions for a human/);
+  assert.match(jira, /Role viewer has no saved login/);
+});
+
+test('runs without --unattended record unattended: false', () => {
+  const project = mkdtempSync(join(tmpdir(), 'qa-loop-'));
+  mkdirSync(join(project, '.qa'));
+  writeFileSync(join(project, '.qa', 'config.yml'), 'language: en\n');
+  assert.equal(run(['run', 'new', '--ticket', 'T-6', '--from', project], project).unattended, false);
+});

@@ -185,3 +185,54 @@ test('reports render in both languages', () => {
     assert.match(jira, lang === 'pl' ? /WYMAGA DECYZJI/ : /NEEDS DECISION/);
   }
 });
+
+// Unattended runs: questions recorded in plan.json instead of asking a human.
+const withNotes = (notes) => ({ ...plan, ...notes });
+const failAC2 = () => [
+  pass('AC-1', 'evidence/AC-1/a.png'),
+  { id: 'AC-2', status: 'FAIL', reproductions: 2, expected: 'only disabled', actual: 'also archived', evidence: ['evidence/AC-2/b.png'] },
+  pass('EX-1', 'evidence/EX-1/c.png'),
+];
+const decideWith = (notes, cases, decisions = {}) => {
+  const normalized = normalize({ plan: withNotes(notes), results: { cases, findings: [] }, decisions, fileExists });
+  return { normalized, ...computeVerdict(normalized) };
+};
+
+test('a failed criterion that depends on an open plan question needs a decision, not a rejection', () => {
+  const question = { id: 'Q-1', question: 'Do archived users count as disabled?', cases: ['AC-2'], assumed: 'no' };
+  const open = decideWith({ open_questions: [question] }, failAC2());
+  assert.equal(open.verdict, 'NEEDS_DECISION');
+  assert.deepEqual(open.reasons, [{ code: 'plan_questions', ids: ['Q-1'] }]);
+  const resolved = decideWith({ open_questions: [question] }, failAC2(), { questions: { 'Q-1': { decision: 'resolved', note: 'archived are not disabled' } } });
+  assert.equal(resolved.verdict, 'REJECT');
+  assert.equal(resolved.normalized.questions[0].state, 'resolved');
+});
+
+test('an open plan question blocks acceptance even when every criterion passes; another failure still rejects', () => {
+  const question = { id: 'Q-1', question: 'Is the default filter "All"?', cases: ['AC-1'] };
+  assert.equal(decideWith({ open_questions: [question] }, allPass()).verdict, 'NEEDS_DECISION');
+  const otherFails = failAC2();
+  assert.equal(decideWith({ open_questions: [question] }, otherFails).verdict, 'REJECT');
+  assert.equal(decideWith({ assumptions: ['Archived users are not disabled'] }, allPass()).verdict, 'ACCEPT');
+});
+
+test('reports list plan questions, assumptions and limits; unattended runs say so', () => {
+  const notes = {
+    open_questions: [{ id: 'Q-1', question: 'Czy zarchiwizowani liczą się jako wyłączeni?', cases: ['AC-2'], assumed: 'nie', options: ['tak', 'nie'] }],
+    assumptions: [{ id: 'A-1', text: 'Domyślny filtr to „Wszyscy”', cases: ['AC-1'] }],
+    limits: ['Rola RKS bez ważnej sesji: jej przypadki zablokowane'],
+  };
+  const results = { cases: failAC2(), findings: [] };
+  const normalized = normalize({ plan: withNotes(notes), results, decisions: {}, fileExists });
+  const input = { lang: 'pl', run: { ticket: 'DEMO-1', unattended: true }, plan: withNotes(notes), normalized, verdict: computeVerdict(normalized), results };
+  for (const out of [renderReport(input), renderJiraComment(input)]) {
+    assert.match(out, /Pytania do człowieka/);
+    assert.match(out, /Q-1 \(dotyczy AC-2\): Czy zarchiwizowani/);
+    assert.match(out, /przyjęto do testu: nie/);
+    assert.match(out, /A-1 \(dotyczy AC-1\): Domyślny filtr/);
+    assert.match(out, /Rola RKS bez ważnej sesji/);
+    assert.match(out, /bez obsługi/);
+    assert.match(out, /FAIL ❓ Q-1/);
+    assert.match(out, /Pytania o kryteria bez odpowiedzi/);
+  }
+});
