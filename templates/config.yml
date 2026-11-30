@@ -49,6 +49,9 @@ jira:
   on_accept: Done               # status / transition name after ACCEPT
   on_reject: To Do              # status / transition name after REJECT
 
+unattended:                     # runs with --unattended (CI): nobody approves the plan
+  data_changes: false           # true: planned data changes count as approved (within safety, with test_data_prefix)
+
 budget:                         # how many cases per mode; minutes guide the tester
   quick:    { regression: 1, exploratory: 1, minutes: 10 }
   standard: { regression: 3, exploratory: 4, minutes: 25 }

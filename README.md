@@ -98,10 +98,29 @@ Run `/qa-loop:setup` once per project. It does three things:
 | `/qa-loop:test path/to/ticket.md` | a ticket from a file |
 | `/qa-loop:test PROJ-123 --retest` | after a fix: the previous repro scripts and failed cases first, then everything again |
 | `/qa-loop:test PROJ-123 --watch` | the same run, with a live view of the tester's browser sessions (`watch: true` in the config makes it the default) |
+| `/qa-loop:test path/to/PROJ-123.md --unattended` | nobody watching, e.g. in CI: no questions and no plan approval (see [Unattended runs](#unattended-runs-ci)) |
 
 You can also ask in your own words, in any language, e.g. "test PROJ-123" or "przetestuj PROJ-123". Reports and Jira comments are in English or Polish (`language` in the config).
 
 **What a run costs.** On a real ticket with 8 acceptance criteria and 14 cases, the tester worked for about 50 minutes and used about 280k tokens, plus the orchestrator's share. A quick run on the demo (4 cases) took 11 minutes and about 135k tokens. Budgets per mode are in the config.
+
+## Unattended runs (CI)
+
+Sometimes nobody is there to answer: a pipeline starts a test after a deploy, and a person reads the result later. `--unattended` runs the same plan, tester and verdict rules without asking anything. Start Claude Code headless, for example `claude -p "/qa-loop:test /work/PROJ-123.md --unattended"` with the plugin loaded. Before the run, provide what a person would:
+
+- `.qa/config.yml`;
+- fresh login states in `.qa/auth/<role>.json` (log the test accounts in with a script before the run);
+- the ticket as a file named `<KEY>.md`, because the run takes its key from the file name.
+
+What changes without a person:
+
+- **No questions.** qa-loop takes the most reasonable reading of the ticket and lists it under "Assumptions" in the report and the Jira comment. When its reading decides whether an acceptance criterion passes or fails, it records an open question instead (`plan.json` → `open_questions`). Such a criterion can't reject or accept the ticket, and the verdict is NEEDS DECISION until a human answers.
+- **No plan approval.** Planned data changes count as approved only with `unattended.data_changes: true` in the config, and only within `safety` and with `test_data_prefix`. Otherwise cases that need a change end up BLOCKED.
+- **No human help.** A step only a person can do, such as an SMS code, leaves its case BLOCKED. An unreachable app or a missing login is listed under "Not tested and limits", and the affected cases are blocked or not run.
+- **Nothing leaves the machine.** No Jira comment, no status change, no writes to `.qa/knowledge.md`, no live view. The caller reads `verdict.json`, `report.md`, `jira-comment.md` and `results.json` from the run directory.
+- **Progress.** While the run works, `qa-loop progress --ticket PROJ-123` prints the phase (`planning`, `testing`, `verdict`, `done`), the number of cases with a result out of the planned ones, and the verdict once there is one.
+
+For a retest, put the previous run's directory back under `.qa/runs/<KEY>/` and add `--retest`.
 
 ## Examples
 
@@ -201,7 +220,7 @@ See also the [privacy policy](PRIVACY.md) and the [security policy](SECURITY.md)
 
 - **Web apps only.** The UI, plus APIs called through the browser session. Data-model, migration and internal-job changes are checked only through what the UI or the API exposes. Emails and external integrations can't be observed.
 - **Evidence isn't attached to Jira**, because the Atlassian MCP can't upload files. The comment carries exact steps and expected vs actual.
-- **Questions go through the orchestrator.** Claude Code subagents can't ask the user questions themselves, so the orchestrator relays them.
+- **Questions go through the orchestrator.** Claude Code subagents can't ask the user questions themselves, so the orchestrator relays them. In an unattended run nobody answers, so they end up in the report.
 - **Claude Code only.** qa-loop needs a local shell and a browser. Its executable in `bin/` also keeps claude.ai chat and Cowork from installing it.
 - **No Windows.** The scripts use a POSIX shell and `zip`.
 

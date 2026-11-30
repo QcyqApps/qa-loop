@@ -18,6 +18,7 @@ const TEXT = {
       no_acceptance_cases: 'Brak kryteriów akceptacji do sprawdzenia', acceptance_not_executed: 'Żadnego kryterium nie udało się wykonać',
       acceptance_unresolved: 'Kryteria bez rozstrzygnięcia', open_questions: 'Otwarte pytania do decyzji',
       bugs_need_decision: 'Błędy do oceny', all_acceptance_passed: 'Wszystkie kryteria akceptacji spełnione, brak blokujących błędów',
+      plan_questions: 'Pytania o kryteria bez odpowiedzi człowieka',
     },
     type: { BUG: '❌ BŁĄD', QUESTION: '❓ PYTANIE' },
     related: { yes: 'tak', no: 'nie (prawdopodobnie istniał wcześniej)', unknown: 'nie wiadomo' },
@@ -33,6 +34,8 @@ const TEXT = {
       createdData: 'Dane utworzone podczas testu', assisted: 'Pomoc człowieka', assistedCases: 'Z pomocą człowieka',
       reproHowTo: 'Skrypt repro uruchamiasz w sesji zalogowanej roli: `playwright-cli -s=<sesja> run-code --filename=<plik>`; zwraca { reproduced, observed }.',
       footer: 'Raport: qa-loop. Werdykt liczony regułami z wyników testera, nie z jego opinii.',
+      unattended: 'bez obsługi', planQuestions: 'Pytania do człowieka', assumptions: 'Założenia (bez potwierdzenia człowieka)',
+      affects: 'dotyczy', assumed: 'przyjęto do testu', options: 'możliwe odpowiedzi', resolved: 'rozstrzygnięte',
     },
     category: {
       functional: 'funkcjonalny', security: 'bezpieczeństwo', ux: 'UX', content: 'treść', visual: 'wygląd',
@@ -56,6 +59,7 @@ const TEXT = {
       no_acceptance_cases: 'No acceptance criteria to check', acceptance_not_executed: 'No acceptance criterion could be executed',
       acceptance_unresolved: 'Unresolved acceptance criteria', open_questions: 'Open questions to decide',
       bugs_need_decision: 'Bugs to assess', all_acceptance_passed: 'All acceptance criteria met, no blocking bugs',
+      plan_questions: 'Questions about the criteria that no human has answered',
     },
     type: { BUG: '❌ BUG', QUESTION: '❓ QUESTION' },
     related: { yes: 'yes', no: 'no (likely pre-existing)', unknown: 'unknown' },
@@ -71,6 +75,8 @@ const TEXT = {
       assisted: 'Human help', assistedCases: 'With human help',
       reproHowTo: 'Run a repro script in a session logged in as the role: `playwright-cli -s=<session> run-code --filename=<file>`; it returns { reproduced, observed }.',
       footer: 'Report: qa-loop. The verdict is computed by rules from the tester’s results, not from its opinion.',
+      unattended: 'unattended', planQuestions: 'Questions for a human', assumptions: 'Assumptions (not confirmed by a human)',
+      affects: 'affects', assumed: 'tested as', options: 'possible answers', resolved: 'resolved',
     },
     category: {
       functional: 'functional', security: 'security', ux: 'UX', content: 'content', visual: 'visual',
@@ -138,7 +144,7 @@ function header(lang, run, plan) {
     '|---|---|',
     `| ${t.h.env} | ${cell(plan.base_url || '—')} |`,
     `| ${t.h.date} | ${cell(run.created_at || '')}${run.duration_min ? ` · ${run.duration_min} min` : ''} |`,
-    `| ${t.h.mode} | ${cell(plan.mode || run.mode || 'standard')}${roles.length ? ` · ${t.h.roles}: ${cell(roles.join(', '))}` : ''} |`,
+    `| ${t.h.mode} | ${cell(plan.mode || run.mode || 'standard')}${run.unattended ? ` · ${t.h.unattended}` : ''}${roles.length ? ` · ${t.h.roles}: ${cell(roles.join(', '))}` : ''} |`,
     `| ${t.h.code} | ${cell(codeLine(run))} |`,
   ].join('\n');
 }
@@ -227,6 +233,29 @@ function fixFirst(lang, failedCases, shown) {
   );
 }
 
+// Plan questions and assumptions (unattended runs record them instead of asking).
+const affects = (lang, ids) => (ids?.length ? ` (${texts(lang).h.affects} ${ids.join(', ')})` : '');
+
+function questionLines(lang, questions) {
+  const t = texts(lang);
+  return questions.map((q) => {
+    const parts = [`- ${q.id}${affects(lang, q.cases)}: ${q.question}`];
+    if (Array.isArray(q.options) && q.options.length) parts.push(` ${t.h.options}: ${q.options.map(String).join(' / ')}.`);
+    if (q.assumed) parts.push(` ${t.h.assumed}: ${q.assumed}.`);
+    if (q.state === 'resolved') parts.push(` ✅ ${t.h.resolved}${q.decision?.note ? `: ${q.decision.note}` : ''}.`);
+    return parts.join('');
+  });
+}
+
+const assumptionLines = (lang, assumptions) => assumptions.map((a) => `- ${a.id}${affects(lang, a.cases)}: ${a.text}`);
+
+// Acceptance cases whose result depends on an open question are marked in the tables.
+function questionMarks(questions = []) {
+  const marks = new Map();
+  for (const q of questions.filter((x) => x.state === 'open')) for (const id of q.cases) marks.set(id, [...(marks.get(id) || []), q.id]);
+  return (id) => (marks.has(id) ? ` ❓ ${marks.get(id).join(', ')}` : '');
+}
+
 export function renderReport({ lang = 'en', run, plan, normalized, verdict, results, consoleHealth = [] }) {
   const t = texts(lang);
   const { acceptance, others, failedCases, shown, followUps, untested } = partition(normalized);
@@ -241,12 +270,18 @@ export function renderReport({ lang = 'en', run, plan, normalized, verdict, resu
   if (helped) out.push(helped, '');
   out.push(header(lang, run, plan), '');
 
+  const questions = normalized.questions || [];
+  const assumptions = normalized.assumptions || [];
+  const mark = questionMarks(questions);
   out.push(`## ${t.h.acceptance}`, '', `| # | ${t.h.criterion} | ${t.h.result} | ${t.h.proof} |`, '|---|---|---|---|');
   for (const c of acceptance) {
     const proof = [cell(caseNote(lang, c), 140), ...pickEvidence(c.evidence, 2).map(link)].filter(Boolean).join(' ');
-    out.push(`| ${c.id} | ${cell(c.title, 140)} | ${t.status[c.status]} | ${proof} |`);
+    out.push(`| ${c.id} | ${cell(c.title, 140)} | ${t.status[c.status]}${mark(c.id)} | ${proof} |`);
   }
   out.push('');
+
+  if (questions.length) out.push(`## ${t.h.planQuestions}`, '', ...questionLines(lang, questions), '');
+  if (assumptions.length) out.push(`## ${t.h.assumptions}`, '', ...assumptionLines(lang, assumptions), '');
 
   if (failedCases.length || shown.length) {
     out.push(`## ${t.h.details}`, '');
@@ -272,7 +307,7 @@ export function renderReport({ lang = 'en', run, plan, normalized, verdict, resu
     out.push(`## ${t.h.createdData}`, '', ...results.created_data.map((d) => `- ${d}`), '');
   }
 
-  const notes = coverageNotes(results, normalized.cases, untested);
+  const notes = [...(normalized.limits || []), ...coverageNotes(results, normalized.cases, untested)];
   if (untested.length || notes.length) {
     out.push(`## ${t.h.untested}`, '');
     for (const c of untested) out.push(`- ${c.id} ${c.title || c.charter || ''} — ${caseNote(lang, c) || t.status[c.status]}`);
@@ -310,18 +345,23 @@ export function renderJiraComment({ lang = 'en', run, plan, normalized, verdict,
   if (top.length) out.push(`**${t.h.fixFirst}:**`, '', ...top.map((line, i) => `${i + 1}. ${line}`), '');
   const helped = assistedLine(lang, normalized.cases, { local: false });
   if (helped) out.push(helped, '');
-  out.push(`${t.h.env}: ${plan.base_url || '—'} · ${run.created_at || ''} · ${t.h.mode}: ${plan.mode || 'standard'}`, '');
+  out.push(`${t.h.env}: ${plan.base_url || '—'} · ${run.created_at || ''} · ${t.h.mode}: ${plan.mode || 'standard'}${run.unattended ? ` (${t.h.unattended})` : ''}`, '');
+  const questions = normalized.questions || [];
+  const assumptions = normalized.assumptions || [];
+  const mark = questionMarks(questions);
   out.push(`**${t.h.acceptance}**`, '', `| # | ${t.h.criterion} | ${t.h.result} |`, '|---|---|---|');
   for (const c of acceptance) {
     const note = c.status === 'PASS' ? '' : ` — ${cell(caseNote(lang, c), 120)}`;
-    out.push(`| ${c.id} | ${cell(c.title, 120)} | ${t.status[c.status]}${note} |`);
+    out.push(`| ${c.id} | ${cell(c.title, 120)} | ${t.status[c.status]}${mark(c.id)}${note} |`);
   }
   out.push('');
+  if (questions.length) out.push(`**${t.h.planQuestions}**`, '', ...questionLines(lang, questions), '');
+  if (assumptions.length) out.push(`**${t.h.assumptions}**`, '', ...assumptionLines(lang, assumptions), '');
   if (failedCases.length || shown.length) {
     out.push(`**${t.h.details}**`, '');
     for (const item of [...failedCases, ...shown]) out.push(detailBlock(lang, item, { local: false, heading: '####' }), '');
   }
-  const notes = coverageNotes(results, normalized.cases, untested);
+  const notes = [...(normalized.limits || []), ...coverageNotes(results, normalized.cases, untested)];
   if (untested.length || notes.length) {
     out.push(`**${t.h.untested}:** ${[...untested.map((c) => `${c.id} (${caseNote(lang, c) || t.status[c.status]})`), ...notes].join('; ')}`, '');
   }
